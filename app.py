@@ -1,13 +1,13 @@
 import re
 import os
 import json
-import uuid
 import time
+import uuid
 import random
 from io import BytesIO
 from datetime import datetime, timezone
 from urllib.parse import urljoin
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict
 
 import pandas as pd
 import requests
@@ -20,11 +20,12 @@ from openpyxl.utils import get_column_letter
 from openpyxl.drawing.image import Image as XLImage
 from PIL import Image as PILImage
 
-# -------------------------------------------------------------------
-# Constants / Layout knobs
-# -------------------------------------------------------------------
+# ========================= Basic config =========================
 
-st.set_page_config(page_title="Amazon Top-20 Scraper", layout="wide")
+st.set_page_config(
+    page_title="Amazon Top-20 Scraper",
+    layout="wide",
+)
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -35,18 +36,17 @@ USER_AGENTS = [
 SAVED_DIR = ".saved_searches"
 os.makedirs(SAVED_DIR, exist_ok=True)
 
-# Excel layout knobs
+# Excel layout tuning
+ITEMS_PER_ROW = 5
+BLOCK_ROWS = 11           # rows per item block
 EXCEL_COL_WIDTH = 24
 EXCEL_IMG_MAX_PX = 220
 EXCEL_IMG_ROW_HEIGHT = 90
-BAND_COLOR_1 = "FFFFFF"
-BAND_COLOR_2 = "F7F7F7"
-RANK_BG = "C45500"  # Amazon orange for rank rows
-LABEL_BOLD = True
+RANK_BG_COLOR = "C45500"  # Amazon orange
+RANK_FONT_COLOR = "FFFFFF"
 
-# -------------------------------------------------------------------
-# Helpers
-# -------------------------------------------------------------------
+# ========================= Small helpers =========================
+
 
 def _session() -> requests.Session:
     s = requests.Session()
@@ -58,7 +58,7 @@ def utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def get_soup(url: str, session: Optional[requests.Session] = None, timeout: int = 15):
+def get_soup(url: str, session: Optional[requests.Session] = None, timeout: int = 20):
     session = session or _session()
     headers = {"User-Agent": random.choice(USER_AGENTS)}
     r = session.get(url, headers=headers, timeout=timeout)
@@ -66,9 +66,7 @@ def get_soup(url: str, session: Optional[requests.Session] = None, timeout: int 
     return BeautifulSoup(r.text, "html.parser"), r.url
 
 
-# -------------------------------------------------------------------
-# Amazon scraping
-# -------------------------------------------------------------------
+# ========================= Amazon scraping =========================
 
 ASIN_REGEXES = [
     re.compile(r"/dp/([A-Z0-9]{10})(?:[/?]|$)"),
@@ -85,40 +83,12 @@ def extract_asin_from_url(url: str) -> Optional[str]:
     return None
 
 
-def _extract_sell_through_from_card(a_tag: BeautifulSoup) -> str:
-    """
-    Try to find a span like:
-      <span class="a-text-bold">500+ bought</span>
-    or similar, near the product anchor on the Best Sellers page.
-    """
-    # Walk up a few ancestors and search within
-    node = a_tag
-    for _ in range(4):
-        if node is None:
-            break
-        spans = node.find_all("span", class_="a-text-bold")
-        for sp in spans:
-            txt = sp.get_text(" ", strip=True)
-            if "bought" in txt.lower():
-                return txt
-        node = node.parent
-
-    # Fallback: first bold span after the anchor
-    sib = a_tag.find_next("span", class_="a-text-bold")
-    if sib:
-        txt = sib.get_text(" ", strip=True)
-        if "bought" in txt.lower():
-            return txt
-
-    return ""
-
-
-def parse_top20_from_category_page(url: str, session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+def parse_top20_from_category_page(url: str, session: Optional[requests.Session] = None) -> List[Dict]:
+    """Parse the first 20 unique ASINs from a Best Sellers page."""
     session = session or _session()
-    soup, final_url = get_soup(url, session)
+    soup, final_url = get_soup(url, session=session)
     anchors = soup.find_all("a", href=True)
-    seen_asins = set()
-    items: List[Dict[str, Any]] = []
+    seen_asins, items = set(), []
 
     for a in anchors:
         href = a.get("href", "")
@@ -136,15 +106,8 @@ def parse_top20_from_category_page(url: str, session: Optional[requests.Session]
 
         item_url = urljoin(final_url, href) if href.startswith("/") else href
         seen_asins.add(asin)
+        items.append({"ASIN": asin, "Title": title or "", "URL": item_url})
 
-        sell_through = _extract_sell_through_from_card(a)
-
-        items.append({
-            "ASIN": asin,
-            "Title": title or "",
-            "URL": item_url,
-            "SellThrough": sell_through,
-        })
         if len(items) >= 20:
             break
 
@@ -216,44 +179,52 @@ def extract_image_from_soup_amzn(soup: BeautifulSoup) -> str:
     return ""
 
 
-def fetch_item_details_amzn(item_url: str,
-                            session: Optional[requests.Session] = None,
-                            retries: int = 2,
-                            delay_range=(1.2, 2.4)) -> (str, str):
+def extract_sellthrough_from_soup_amzn(soup: BeautifulSoup) -> str:
+    """
+    Try to read the "500+ bought in past month" style text from the product page.
+    """
+    # Common pattern: span with 'bought in past' text
+    for span in soup.find_all("span"):
+        txt = span.get_text(" ", strip=True)
+        if not txt:
+            continue
+        if "bought" in txt.lower() and "past" in txt.lower():
+            # Normalize spaces
+            return " ".join(txt.split())
+
+    # Fallback: look for 'purchased' text
+    for span in soup.find_all("span"):
+        txt = span.get_text(" ", strip=True)
+        if not txt:
+            continue
+        if "purchased" in txt.lower():
+            return " ".join(txt.split())
+
+    return ""
+
+
+def fetch_item_details_amzn(
+    item_url: str,
+    session: Optional[requests.Session] = None,
+    retries: int = 2,
+    delay_range=(1.0, 2.2)
+):
     session = session or _session()
     for attempt in range(retries + 1):
         try:
-            soup, _ = get_soup(item_url, session, timeout=20)
+            soup, _ = get_soup(item_url, session=session, timeout=20)
             price = extract_price_from_soup_amzn(soup)
-            image = extract_image_from_soup_amzn(soup)
-            return price, image
+            img = extract_image_from_soup_amzn(soup)
+            sell = extract_sellthrough_from_soup_amzn(soup)
+            return price, img, sell
         except Exception:
             if attempt >= retries:
-                return "", ""
+                return "", "", ""
             time.sleep(random.uniform(*delay_range))
-    return "", ""
+    return "", "", ""
 
 
-def _download_image_bytes(url: str, max_px: int = EXCEL_IMG_MAX_PX) -> Optional[BytesIO]:
-    """Fetch & resize image; return PNG bytes or None."""
-    try:
-        if not url or not isinstance(url, str):
-            return None
-        resp = requests.get(url, headers={"User-Agent": random.choice(USER_AGENTS)}, timeout=15)
-        resp.raise_for_status()
-        img = PILImage.open(BytesIO(resp.content)).convert("RGBA")
-        img.thumbnail((max_px, max_px), PILImage.LANCZOS)
-        buff = BytesIO()
-        img.save(buff, format="PNG")
-        buff.seek(0)
-        return buff
-    except Exception:
-        return None
-
-
-# -------------------------------------------------------------------
-# Persistence (saved searches as CSV + meta)
-# -------------------------------------------------------------------
+# ========================= Persistence helpers =========================
 
 def _run_path(run_id: str) -> str:
     return os.path.join(SAVED_DIR, run_id)
@@ -267,7 +238,7 @@ def _data_path(run_id: str) -> str:
     return os.path.join(_run_path(run_id), "data.csv")
 
 
-def list_saved_runs() -> List[Dict[str, Any]]:
+def list_saved_runs() -> List[Dict]:
     runs = []
     for rid in os.listdir(SAVED_DIR):
         rp = _run_path(rid)
@@ -284,7 +255,7 @@ def list_saved_runs() -> List[Dict[str, Any]]:
     return runs
 
 
-def save_run(run_id: str, df: pd.DataFrame, meta: Dict[str, Any]) -> None:
+def save_run(run_id: str, df: pd.DataFrame, meta: Dict):
     os.makedirs(_run_path(run_id), exist_ok=True)
     df.to_csv(_data_path(run_id), index=False, encoding="utf-8")
     meta["updated_at"] = utc_now_str()
@@ -292,7 +263,7 @@ def save_run(run_id: str, df: pd.DataFrame, meta: Dict[str, Any]) -> None:
         json.dump(meta, f, indent=2)
 
 
-def load_run(run_id: str) -> (pd.DataFrame, Dict[str, Any]):
+def load_run(run_id: str):
     df = pd.read_csv(_data_path(run_id), dtype=str).fillna("")
     with open(_meta_path(run_id), "r", encoding="utf-8") as f:
         meta = json.load(f)
@@ -302,7 +273,7 @@ def load_run(run_id: str) -> (pd.DataFrame, Dict[str, Any]):
     return df, meta
 
 
-def new_run_meta(category_desc: str, amazon_url: str, fetched_at: str, name: Optional[str] = None) -> Dict[str, Any]:
+def new_run_meta(category_desc: str, amazon_url: str, fetched_at: str, name: Optional[str] = None) -> Dict:
     now = utc_now_str()
     return {
         "name": name or (category_desc or "Top 20"),
@@ -314,12 +285,10 @@ def new_run_meta(category_desc: str, amazon_url: str, fetched_at: str, name: Opt
     }
 
 
-# -------------------------------------------------------------------
-# Session state init
-# -------------------------------------------------------------------
+# ========================= Session state init =========================
 
 if "results" not in st.session_state:
-    st.session_state.results: Optional[pd.DataFrame] = None
+    st.session_state.results = None
 if "current_run_id" not in st.session_state:
     st.session_state.current_run_id = None
 if "current_meta" not in st.session_state:
@@ -327,127 +296,99 @@ if "current_meta" not in st.session_state:
 if "autosave" not in st.session_state:
     st.session_state.autosave = True
 if "view_mode" not in st.session_state:
-    st.session_state.view_mode = "List"
-if "delay_min" not in st.session_state:
-    st.session_state.delay_min = 1.0
-if "delay_max" not in st.session_state:
-    st.session_state.delay_max = 2.0
+    st.session_state.view_mode = "Grid"  # Grid | List | Compact
 
 
 def maybe_autosave():
-    if (
-        st.session_state.autosave
-        and st.session_state.current_run_id
-        and st.session_state.results is not None
-    ):
+    if st.session_state.autosave and st.session_state.current_run_id and st.session_state.results is not None:
         save_run(st.session_state.current_run_id, st.session_state.results, st.session_state.current_meta)
 
 
-# -------------------------------------------------------------------
-# Sidebar: Saved searches + settings
-# -------------------------------------------------------------------
+# ========================= Sidebar: Saved searches + settings =========================
 
 with st.sidebar:
     st.header("Saved Searches")
 
-    saved = list_saved_runs()
-    selected_run = None
-    if saved:
-        labels = [f"{r['name']}  —  {r.get('updated_at','')}" for r in saved]
-        idx = st.selectbox("Saved runs", options=list(range(len(saved))),
-                           format_func=lambda i: labels[i])
-        selected_run = saved[idx]
+    saved_runs = list_saved_runs()
+    if saved_runs:
+        labels = [f"{r['name']}  —  {r.get('updated_at','')}" for r in saved_runs]
+        idx = st.selectbox(
+            "Select saved search",
+            options=list(range(len(saved_runs))),
+            format_func=lambda i: labels[i],
+        )
+        sel = saved_runs[idx]
 
-        col_s1, col_s2, col_s3 = st.columns(3)
-        with col_s1:
+        c1, c2, c3 = st.columns([1, 1, 1])
+        with c1:
             if st.button("Load"):
-                df, meta = load_run(selected_run["id"])
+                df, meta = load_run(sel["id"])
                 st.session_state.results = df
-                st.session_state.current_run_id = selected_run["id"]
+                st.session_state.current_run_id = sel["id"]
                 st.session_state.current_meta = meta
                 st.success(f"Loaded: {meta.get('name')}")
-        with col_s2:
-            if st.button("Save") and st.session_state.results is not None:
-                if st.session_state.current_run_id:
+        with c2:
+            if st.button("Save", disabled=(st.session_state.results is None)):
+                if st.session_state.current_run_id and st.session_state.results is not None:
                     save_run(st.session_state.current_run_id, st.session_state.results, st.session_state.current_meta)
                     st.success("Saved.")
-        with col_s3:
+        with c3:
             if st.button("Delete"):
                 import shutil
-                shutil.rmtree(_run_path(selected_run["id"]), ignore_errors=True)
-                st.warning("Deleted. Refreshing list…")
-                st.rerun()
+                try:
+                    shutil.rmtree(_run_path(sel["id"]), ignore_errors=True)
+                    st.warning("Deleted. Refreshing list…")
+                    st.experimental_rerun()
+                except Exception as e:
+                    st.error(f"Delete failed: {e}")
     else:
         st.caption("No saved searches yet.")
 
     st.markdown("---")
-    st.subheader("⚙️ Settings")
+    st.subheader("Settings")
     st.session_state.autosave = st.checkbox("Autosave edits", value=st.session_state.autosave)
-    st.session_state.delay_min = st.slider("Min per-item delay (sec)", 0.5, 5.0, st.session_state.delay_min, 0.1)
-    st.session_state.delay_max = st.slider("Max per-item delay (sec)", 0.6, 6.0, st.session_state.delay_max, 0.1)
-    if st.session_state.delay_max < st.session_state.delay_min:
-        st.session_state.delay_max = st.session_state.delay_min
 
+# ========================= Top bar controls =========================
 
-# -------------------------------------------------------------------
-# Main layout: top bar, inputs, results
-# -------------------------------------------------------------------
+st.title("Amazon Top-20 Scraper → Excel (with MC columns)")
 
-st.title("Amazon Top-20 Scraper → Excel (Top20 + Data)")
-
-# Inputs row sits *below* the control bar
-if "amz_url" not in st.session_state:
-    st.session_state.amz_url = ""
-if "category_desc" not in st.session_state:
-    st.session_state.category_desc = ""
-
-# Top control bar
-bar = st.container()
-with bar:
-    col_b1, col_b2, col_b3 = st.columns([1, 1, 2])
-    with col_b1:
-        fetch_btn = st.button("Fetch Top 20", type="primary")
-    with col_b2:
-        export_placeholder = st.empty()
-    with col_b3:
-        st.session_state.view_mode = st.radio(
-            "View",
-            options=["List", "Grid", "Amazon-like"],
-            horizontal=True,
-            label_visibility="visible"
-        )
-
-# URL + name inputs
-col_in1, col_in2 = st.columns([3, 2])
-with col_in1:
-    st.session_state.amz_url = st.text_input(
-        "Amazon Best Sellers URL",
-        value=st.session_state.amz_url,
-        placeholder="https://www.amazon.com/gp/bestsellers/pc/....",
+tb1, tb2, tb3, tb4 = st.columns([1.2, 1.2, 2, 1.8])
+with tb1:
+    fetch_btn = st.button("Fetch Top 20", type="primary")
+with tb2:
+    export_placeholder = st.empty()
+with tb3:
+    st.session_state.view_mode = st.radio(
+        "View",
+        options=["Grid", "List", "Compact"],
+        horizontal=True,
     )
-with col_in2:
-    st.session_state.category_desc = st.text_input(
-        "Short Description (for your reference)",
-        value=st.session_state.category_desc,
+with tb4:
+    st.caption("Grid/List views are for Amazon only; MC fields live in Excel export.")
+
+# Inputs (below bar)
+c_in1, c_in2 = st.columns([3, 2])
+with c_in1:
+    amz_url = st.text_input(
+        "Amazon Best Sellers URL",
+        placeholder="https://www.amazon.com/gp/bestsellers/pc/17441247011/…",
+    )
+with c_in2:
+    category_desc = st.text_input(
+        "Category name (for your reference)",
         placeholder="e.g., Single Board Computers",
     )
 
-amz_url = st.session_state.amz_url.strip()
-category_desc = st.session_state.category_desc.strip()
-
-
-# -------------------------------------------------------------------
-# Fetch handler
-# -------------------------------------------------------------------
+# ========================= Fetch handler =========================
 
 if fetch_btn:
-    if not amz_url or not amz_url.lower().startswith("http"):
-        st.error("Please enter a valid Amazon Best Sellers URL (must start with http/https).")
+    if not amz_url.strip():
+        st.error("Please enter a valid Amazon Best Sellers URL.")
     else:
         session = _session()
         st.info("Fetching top 20 items from Amazon...")
         try:
-            items = parse_top20_from_category_page(amz_url, session)
+            items = parse_top20_from_category_page(amz_url.strip(), session=session)
         except Exception as e:
             st.error(f"Failed to fetch category page: {e}")
             items = []
@@ -461,20 +402,15 @@ if fetch_btn:
         for idx, it in enumerate(items):
             rank = idx + 1
             status.write(f"Scraping {rank} of {total}…")
-            price, image_url = fetch_item_details_amzn(it.get("URL", ""), session)
-            img_bytes = None
-            if image_url:
-                img_bytes = _download_image_bytes(image_url, max_px=EXCEL_IMG_MAX_PX)
-
+            price, img, sell = fetch_item_details_amzn(it.get("URL", ""), session=session)
             out_rows.append({
+                "ImageURL": img,
                 "Rank": rank,
+                "Title": it.get("Title", ""),
+                "SellThrough": sell,
                 "ASIN": it.get("ASIN", ""),
                 "AmazonURL": it.get("URL", ""),
-                "ImageURL": image_url or "",
-                "Title": it.get("Title", ""),
-                "AmazonPrice": price or "",
-                "SellThrough": it.get("SellThrough", ""),
-                # Micro Center-related columns (blank / manual)
+                "AmazonPrice": price,
                 "MCSKU": "",
                 "MCTitle": "",
                 "MCRetail": "",
@@ -482,325 +418,354 @@ if fetch_btn:
                 "Avg1_4": "",
                 "AttrMatch": "",
                 "Notes": "",
-                # Meta
                 "FetchedAt": ts,
-                "CategoryDesc": category_desc,
-                "AmazonBestURL": amz_url,
-                # For UI images
-                "ImageBytes": img_bytes.getvalue() if img_bytes else b"",
+                "CategoryDesc": category_desc.strip(),
+                "AmazonBestURL": amz_url.strip(),
             })
-
             if progress:
                 progress.progress(int(((idx + 1) / max(total, 1)) * 100))
-            time.sleep(random.uniform(st.session_state.delay_min, st.session_state.delay_max))
+            time.sleep(random.uniform(1.0, 2.2))
 
         if progress:
             progress.empty()
-        status.success("Top 20 fetched!")
+        status.success(f"Top 20 fetched!")
 
-        df = pd.DataFrame(out_rows)
-
-        st.session_state.results = df
+        cols = [
+            "ImageURL", "Rank", "Title", "SellThrough", "ASIN", "AmazonURL", "AmazonPrice",
+            "MCSKU", "MCTitle", "MCRetail", "MCCost", "Avg1_4",
+            "AttrMatch", "Notes",
+            "FetchedAt", "CategoryDesc", "AmazonBestURL",
+        ]
+        st.session_state.results = pd.DataFrame(out_rows, columns=cols)
         st.session_state.current_run_id = None
         st.session_state.current_meta = None
 
-
-# -------------------------------------------------------------------
-# Excel builder (Top 20 + Data), with MC columns first in Data tab
-# -------------------------------------------------------------------
-
-def build_xlsx_two_sheets(df: pd.DataFrame) -> bytes:
-    wb = Workbook()
-    ws_top = wb.active
-    ws_top.title = "Top 20"
-    ws_data = wb.create_sheet("Data")
-
-    # Data sheet column order (MC columns first)
-    cols = [
-        "MCSKU",        # 1
-        "MCTitle",      # 2
-        "MCRetail",     # 3
-        "MCCost",       # 4
-        "Avg1_4",       # 5
-        "AttrMatch",    # 6
-        "Notes",        # 7
-        "Rank",         # 8
-        "ASIN",         # 9
-        "AmazonURL",    # 10
-        "ImageURL",     # 11
-        "Title",        # 12
-        "AmazonPrice",  # 13
-        "SellThrough",  # 14
-        "FetchedAt",    # 15
-        "CategoryDesc", # 16
-        "AmazonBestURL" # 17
-    ]
-
-    # Header row
-    for j, c in enumerate(cols, start=1):
-        ws_data.cell(row=1, column=j, value=c)
-
-    top20 = df.copy()
-    if "Rank" in top20.columns:
-        top20 = top20.sort_values("Rank")
-    top20 = top20.head(20).reset_index(drop=True)
-
-    for i, r in top20.iterrows():
-        values = [
-            r.get("MCSKU", ""),
-            r.get("MCTitle", ""),
-            r.get("MCRetail", ""),
-            r.get("MCCost", ""),
-            r.get("Avg1_4", ""),
-            r.get("AttrMatch", ""),
-            r.get("Notes", ""),
-            int(r.get("Rank", i + 1)),
-            r.get("ASIN", ""),
-            r.get("AmazonURL", ""),
-            r.get("ImageURL", ""),
-            r.get("Title", ""),
-            r.get("AmazonPrice", ""),
-            r.get("SellThrough", ""),
-            r.get("FetchedAt", ""),
-            r.get("CategoryDesc", ""),
-            r.get("AmazonBestURL", ""),
-        ]
-        for j, v in enumerate(values, start=1):
-            ws_data.cell(row=2 + i, column=j, value=v)
-
-    # Some reasonable widths
-    data_widths = [14, 40, 12, 12, 12, 20, 30, 6, 12, 30, 30, 50, 12, 18, 20, 24, 32]
-    for j, w in enumerate(data_widths, start=1):
-        ws_data.column_dimensions[get_column_letter(j)].width = w
-    ws_data.freeze_panes = "A2"
-
-    # ----- Top 20 layout (5 across, compact, banded, with sell-through) -----
-
-    ITEMS_PER_ROW = 5
-    BLOCK_ROWS = 11  # image + 10 text rows
-    START_ROW = 1
-    START_COL = 1
-
-    left_wrap = Alignment(horizontal="left", vertical="top", wrap_text=True)
-    left_mid = Alignment(horizontal="left", vertical="center", wrap_text=True)
-    center_mid = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    bold = Font(bold=LABEL_BOLD, color="FFFFFF")
-    bold_dark = Font(bold=LABEL_BOLD)
-    thin = Side(style="thin", color="DDDDDD")
-    box = Border(left=thin, right=thin, top=thin, bottom=thin)
-    band1 = PatternFill("solid", fgColor=BAND_COLOR_1)
-    band2 = PatternFill("solid", fgColor=BAND_COLOR_2)
-    rank_fill = PatternFill("solid", fgColor=RANK_BG)
-
-    for c in range(START_COL, START_COL + ITEMS_PER_ROW):
-        ws_top.column_dimensions[get_column_letter(c)].width = EXCEL_COL_WIDTH
-
-    def DREF(col_idx: int, data_row: int) -> str:
-        return f"Data!{get_column_letter(col_idx)}{data_row}"
-
-    for idx in range(len(top20)):
-        group = idx // ITEMS_PER_ROW
-        col = START_COL + (idx % ITEMS_PER_ROW)
-        base = START_ROW + group * BLOCK_ROWS
-        data_row = 2 + idx
-        band_fill = band1 if (group % 2 == 0) else band2
-
-        # Image
-        img_url = ws_data.cell(row=data_row, column=11).value  # ImageURL
-        amazon_url = ws_data.cell(row=data_row, column=10).value  # AmazonURL
-
-        img_buf = _download_image_bytes(img_url, max_px=EXCEL_IMG_MAX_PX)
-        if img_buf:
-            xl_img = XLImage(img_buf)
-            xl_img.anchor = f"{get_column_letter(col)}{base}"
-            ws_top.add_image(xl_img)
-
-        cell = ws_top.cell(row=base, column=col, value=" ")
-        if amazon_url:
-            cell.hyperlink = amazon_url
-        cell.alignment = center_mid
-        cell.border = box
-        cell.fill = band_fill
-        ws_top.row_dimensions[base].height = EXCEL_IMG_ROW_HEIGHT
-
-        # Rank row (with Amazon orange background)
-        c = ws_top.cell(row=base + 1, column=col,
-                        value=f'= "Rank: #" & {DREF(8, data_row)}')
-        c.alignment = left_mid
-        c.font = bold
-        c.border = box
-        c.fill = rank_fill
-
-        # Sell-through
-        c = ws_top.cell(row=base + 2, column=col,
-                        value=f'= "Sell-through: " & {DREF(14, data_row)}')
-        c.alignment = left_mid
-        c.font = bold_dark
-        c.border = box
-        c.fill = band_fill
-
-        # Amazon Title
-        c = ws_top.cell(row=base + 3, column=col,
-                        value=f'= "Amazon: " & {DREF(12, data_row)}')
-        c.alignment = left_wrap
-        c.border = box
-        c.fill = band_fill
-
-        # Amazon price
-        c = ws_top.cell(row=base + 4, column=col,
-                        value=f'= "Amazon Price: " & {DREF(13, data_row)}')
-        c.alignment = left_mid
-        c.font = bold_dark
-        c.border = box
-        c.fill = band_fill
-
-        # MC SKU
-        c = ws_top.cell(row=base + 5, column=col,
-                        value=f'= "MC SKU: " & {DREF(1, data_row)}')
-        c.alignment = left_mid
-        c.border = box
-        c.fill = band_fill
-
-        # MC Title
-        c = ws_top.cell(row=base + 6, column=col,
-                        value=f'= "MC Title: " & {DREF(2, data_row)}')
-        c.alignment = left_wrap
-        c.border = box
-        c.fill = band_fill
-
-        # MC Retail
-        c = ws_top.cell(row=base + 7, column=col,
-                        value=f'= "MC Retail: " & {DREF(3, data_row)}')
-        c.alignment = left_mid
-        c.font = bold_dark
-        c.border = box
-        c.fill = band_fill
-
-        # MC Cost
-        c = ws_top.cell(row=base + 8, column=col,
-                        value=f'= "MC Cost: " & {DREF(4, data_row)}')
-        c.alignment = left_mid
-        c.border = box
-        c.fill = band_fill
-
-        # 1–4 Avg
-        c = ws_top.cell(row=base + 9, column=col,
-                        value=f'= "1-4 Avg: " & {DREF(5, data_row)}')
-        c.alignment = left_mid
-        c.border = box
-        c.fill = band_fill
-
-        # Attributes
-        c = ws_top.cell(row=base + 10, column=col,
-                        value=f'= "Attributes: " & {DREF(6, data_row)}')
-        c.alignment = left_wrap
-        c.border = box
-        c.fill = band_fill
-
-        # Notes
-        c = ws_top.cell(row=base + 11, column=col,
-                        value=f'= "Notes: " & {DREF(7, data_row)}')
-        c.alignment = left_wrap
-        c.border = box
-        c.fill = band_fill
-
-    ws_top.freeze_panes = None
-
-    bio = BytesIO()
-    wb.save(bio)
-    bio.seek(0)
-    return bio.read()
-
-
-# -------------------------------------------------------------------
-# Results view (web) – unchanged behaviour, just uses SellThrough + ImageBytes
-# -------------------------------------------------------------------
+# ========================= Web view =========================
 
 if st.session_state.results is not None and not st.session_state.results.empty:
     df = st.session_state.results.copy()
-
-    # Restore meta if available
     meta = st.session_state.current_meta or {
         "name": df.iloc[0].get("CategoryDesc") or "Top 20",
         "fetched_at": df.iloc[0].get("FetchedAt"),
         "amazon_url": df.iloc[0].get("AmazonBestURL"),
     }
 
-    header_cols = st.columns([3, 2, 2])
-    with header_cols[0]:
+    head_cols = st.columns([3, 2, 2])
+    with head_cols[0]:
         st.subheader(meta.get("name", "Top 20"))
-    with header_cols[1]:
+    with head_cols[1]:
         st.caption(f"Pulled at: {meta.get('fetched_at', '')}")
-    with header_cols[2]:
+    with head_cols[2]:
         if meta.get("amazon_url"):
-            st.caption(f"[Source: Amazon Best Sellers]({meta['amazon_url']})")
+            st.caption(f"[Source Best Sellers page]({meta['amazon_url']})")
 
-    # --- View modes ---
+    st.markdown("""
+        <style>
+        .tight p { margin: 0.1rem 0 !important; }
+        .tiny { font-size: 0.85rem; color: #6b7280; }
+        .price { font-weight: 600; }
+        .card {
+            background-color: #ffffff;
+            border-radius: 0.5rem;
+            padding: 0.6rem;
+            border: 1px solid #e5e7eb;
+        }
+        </style>
+    """, unsafe_allow_html=True)
+
     mode = st.session_state.view_mode
 
     if mode == "List":
-        show_cols = ["Rank", "Title", "AmazonPrice", "SellThrough", "ASIN"]
-        st.dataframe(df[show_cols].sort_values("Rank"), use_container_width=True)
+        for _, row in df.iterrows():
+            c1, c2 = st.columns([1, 4])
+            with c1:
+                if row.get("ImageURL"):
+                    try:
+                        img_data = requests.get(
+                            row["ImageURL"],
+                            headers={"User-Agent": random.choice(USER_AGENTS)},
+                            timeout=8,
+                        ).content
+                        st.image(img_data, width=90)
+                    except Exception:
+                        st.write("—")
+                else:
+                    st.write("—")
+            with c2:
+                st.markdown(
+                    f"<div class='card'><div class='tight'>"
+                    f"<b>#{int(row['Rank'])}</b> — {row['Title'] or '(no title)'}<br>"
+                    f"<span class='price'>{row['AmazonPrice'] or ''}</span>"
+                    f"{('<br><span class=\"tiny\">' + row['SellThrough'] + '</span>') if row.get('SellThrough') else ''}<br>"
+                    f"<span class='tiny'>ASIN: {row['ASIN']}</span>"
+                    f"</div></div>",
+                    unsafe_allow_html=True,
+                )
+                if row.get("AmazonURL"):
+                    st.markdown(f"[Amazon link]({row['AmazonURL']})")
+            st.markdown("---")
 
-    elif mode == "Grid":
-        st.markdown("#### Grid view (4 × 5)")
-        # 20 items max, chunked into rows of 4
+    elif mode == "Compact":
+        st.dataframe(
+            df[["Rank", "Title", "SellThrough", "AmazonPrice", "ASIN", "AmazonURL"]],
+            use_container_width=True,
+        )
+
+    else:  # Grid
+        cols_per_row = 4
         rows = []
-        tmp = df.sort_values("Rank").head(20).reset_index(drop=True)
-        for i in range(0, len(tmp), 4):
-            rows.append(tmp.iloc[i:i+4])
+        for i in range(0, len(df), cols_per_row):
+            rows.append(df.iloc[i:i + cols_per_row])
 
         for chunk in rows:
-            cols = st.columns(len(chunk))
-            for col, (_, row) in zip(cols, chunk.iterrows()):
-                with col:
-                    img_bytes = row.get("ImageBytes", b"")
-                    if isinstance(img_bytes, (bytes, bytearray)) and img_bytes:
-                        st.image(img_bytes, width=120)
-                    st.markdown(f"**#{int(row['Rank'])}**")
-                    if row.get("Title"):
-                        st.write(row["Title"])
-                    if row.get("AmazonPrice"):
-                        st.write(row["AmazonPrice"])
-                    if row.get("SellThrough"):
-                        st.caption(row["SellThrough"])
+            c_list = st.columns(cols_per_row)
+            for col_idx, (_, row) in enumerate(chunk.iterrows()):
+                with c_list[col_idx]:
+                    st.markdown("<div class='card'>", unsafe_allow_html=True)
+                    if row.get("ImageURL"):
+                        try:
+                            img_data = requests.get(
+                                row["ImageURL"],
+                                headers={"User-Agent": random.choice(USER_AGENTS)},
+                                timeout=8,
+                            ).content
+                            st.image(img_data, width=120)
+                        except Exception:
+                            st.write("—")
+                    else:
+                        st.write("—")
+
+                    st.markdown(
+                        f"<div class='tight'><b>#{int(row['Rank'])}</b><br>"
+                        f"{row['Title'] or '(no title)'}<br>"
+                        f"<span class='price'>{row['AmazonPrice'] or ''}</span>"
+                        f"{('<br><span class=\"tiny\">' + row['SellThrough'] + '</span>') if row.get('SellThrough') else ''}<br>"
+                        f"<span class='tiny'>ASIN: {row['ASIN']}</span></div>",
+                        unsafe_allow_html=True,
+                    )
                     if row.get("AmazonURL"):
-                        st.markdown(f"[Amazon Link]({row['AmazonURL']})")
-            st.markdown("---")
+                        st.markdown(f"[Amazon link]({row['AmazonURL']})")
+                    st.markdown("</div>", unsafe_allow_html=True)
 
-    else:  # "Amazon-like"
-        st.markdown("#### Amazon-like vertical cards")
-        tmp = df.sort_values("Rank").head(20).reset_index(drop=True)
-        for _, row in tmp.iterrows():
-            cols = st.columns([1, 3])
-            with cols[0]:
-                img_bytes = row.get("ImageBytes", b"")
-                if isinstance(img_bytes, (bytes, bytearray)) and img_bytes:
-                    st.image(img_bytes, width=120)
-            with cols[1]:
-                st.markdown(f"**#{int(row['Rank'])}**")
-                if row.get("Title"):
-                    st.write(row["Title"])
-                price_line = row.get("AmazonPrice") or ""
-                if price_line:
-                    st.markdown(f"**{price_line}**")
-                if row.get("SellThrough"):
-                    st.caption(row["SellThrough"])
-                meta_line = f"ASIN: {row.get('ASIN','')}"
-                st.caption(meta_line)
-                if row.get("AmazonURL"):
-                    st.markdown(f"[View on Amazon]({row['AmazonURL']})")
-            st.markdown("---")
+    # ========================= Excel export builder =========================
 
-    maybe_autosave()
+    def _download_image_bytes(url: str, max_px: int = EXCEL_IMG_MAX_PX) -> Optional[BytesIO]:
+        try:
+            if not url:
+                return None
+            resp = requests.get(
+                url,
+                headers={"User-Agent": random.choice(USER_AGENTS)},
+                timeout=12,
+            )
+            resp.raise_for_status()
+            img = PILImage.open(BytesIO(resp.content)).convert("RGBA")
+            img.thumbnail((max_px, max_px), PILImage.LANCZOS)
+            buff = BytesIO()
+            img.save(buff, format="PNG")
+            buff.seek(0)
+            return buff
+        except Exception:
+            return None
 
-    # Export button (Excel) – using current df
+    def build_xlsx_two_sheets(df_in: pd.DataFrame) -> bytes:
+        wb = Workbook()
+        ws_top = wb.active
+        ws_top.title = "Top 20"
+        ws_data = wb.create_sheet("Data")
+
+        # ---- Data sheet columns (MC-first, per your order) ----
+        cols = [
+            "MCSKU", "MCTitle", "MCRetail", "MCCost", "Avg1_4",
+            "AttrMatch", "Notes",
+            "Rank", "Title", "SellThrough", "ASIN", "AmazonURL",
+            "ImageURL", "AmazonPrice",
+            "FetchedAt", "CategoryDesc", "AmazonBestURL",
+        ]
+
+        # header row
+        for j, c in enumerate(cols, start=1):
+            ws_data.cell(row=1, column=j, value=c)
+
+        top20 = df_in.head(20).reset_index(drop=True)
+        for i, r in top20.iterrows():
+            values = [
+                r.get("MCSKU", ""),
+                r.get("MCTitle", ""),
+                r.get("MCRetail", ""),
+                r.get("MCCost", ""),
+                r.get("Avg1_4", ""),
+                r.get("AttrMatch", ""),
+                r.get("Notes", ""),
+                int(r.get("Rank", i + 1)),
+                r.get("Title", ""),
+                r.get("SellThrough", ""),
+                r.get("ASIN", ""),
+                r.get("AmazonURL", ""),
+                r.get("ImageURL", ""),
+                r.get("AmazonPrice", ""),
+                r.get("FetchedAt", ""),
+                r.get("CategoryDesc", ""),
+                r.get("AmazonBestURL", ""),
+            ]
+            for j, v in enumerate(values, start=1):
+                ws_data.cell(row=2 + i, column=j, value=v)
+
+        # set widths
+        widths = [14, 40, 12, 12, 12, 24, 24, 6, 40, 18, 14, 30, 30, 12, 20, 24, 32]
+        for j, w in enumerate(widths, start=1):
+            ws_data.column_dimensions[get_column_letter(j)].width = w
+        ws_data.freeze_panes = "A2"
+
+        # ---- Top 20 layout ----
+        left_wrap = Alignment(horizontal="left", vertical="top", wrap_text=True)
+        left_mid = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        center_mid = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        bold = Font(bold=True)
+        thin = Side(style="thin", color="DDDDDD")
+        box = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+        rank_fill = PatternFill("solid", fgColor=RANK_BG_COLOR)
+        rank_font = Font(bold=True, color=RANK_FONT_COLOR)
+
+        for c in range(1, ITEMS_PER_ROW + 1):
+            ws_top.column_dimensions[get_column_letter(c)].width = EXCEL_COL_WIDTH
+
+        def DREF(col_idx: int, data_row: int) -> str:
+            return f"Data!{get_column_letter(col_idx)}{data_row}"
+
+        for idx in range(len(top20)):
+            group = idx // ITEMS_PER_ROW
+            col = 1 + (idx % ITEMS_PER_ROW)
+            base = 1 + group * BLOCK_ROWS
+            data_row = 2 + idx
+
+            img_url = ws_data.cell(row=data_row, column=13).value  # ImageURL col
+            amazon_url = ws_data.cell(row=data_row, column=12).value  # AmazonURL col
+
+            img_buf = _download_image_bytes(img_url, max_px=EXCEL_IMG_MAX_PX)
+            if img_buf:
+                xl_img = XLImage(img_buf)
+                xl_img.anchor = f"{get_column_letter(col)}{base}"
+                ws_top.add_image(xl_img)
+
+            # image row
+            cell = ws_top.cell(row=base, column=col, value="")
+            if amazon_url:
+                cell.hyperlink = amazon_url
+            cell.alignment = center_mid
+            cell.border = box
+            ws_top.row_dimensions[base].height = EXCEL_IMG_ROW_HEIGHT
+
+            # Rank row
+            c = ws_top.cell(
+                row=base + 1,
+                column=col,
+                value=f'= "Rank: #" & {DREF(8, data_row)}',
+            )
+            c.alignment = center_mid
+            c.font = rank_font
+            c.border = box
+            c.fill = rank_fill
+
+            # Title
+            c = ws_top.cell(
+                row=base + 2,
+                column=col,
+                value=f"= {DREF(9, data_row)}",
+            )
+            c.alignment = left_wrap
+            c.border = box
+
+            # Amazon price
+            c = ws_top.cell(
+                row=base + 3,
+                column=col,
+                value=f'= "Price: " & {DREF(14, data_row)}',
+            )
+            c.alignment = left_mid
+            c.font = bold
+            c.border = box
+
+            # Sell-through
+            c = ws_top.cell(
+                row=base + 4,
+                column=col,
+                value=f'= "Sold: " & {DREF(10, data_row)}',
+            )
+            c.alignment = left_mid
+            c.border = box
+
+            # MC SKU
+            c = ws_top.cell(
+                row=base + 5,
+                column=col,
+                value=f'= "MC SKU: " & {DREF(1, data_row)}',
+            )
+            c.alignment = left_mid
+            c.border = box
+
+            # MC Retail
+            c = ws_top.cell(
+                row=base + 6,
+                column=col,
+                value=f'= "MC Retail: " & {DREF(3, data_row)}',
+            )
+            c.alignment = left_mid
+            c.border = box
+
+            # MC Cost
+            c = ws_top.cell(
+                row=base + 7,
+                column=col,
+                value=f'= "MC Cost: " & {DREF(4, data_row)}',
+            )
+            c.alignment = left_mid
+            c.border = box
+
+            # 1-4 Avg
+            c = ws_top.cell(
+                row=base + 8,
+                column=col,
+                value=f'= "1-4 Avg: " & {DREF(5, data_row)}',
+            )
+            c.alignment = left_mid
+            c.border = box
+
+            # Attributes
+            c = ws_top.cell(
+                row=base + 9,
+                column=col,
+                value=f'= "Attributes: " & {DREF(6, data_row)}',
+            )
+            c.alignment = left_wrap
+            c.border = box
+
+            # Notes
+            c = ws_top.cell(
+                row=base + 10,
+                column=col,
+                value=f'= "Notes: " & {DREF(7, data_row)}',
+            )
+            c.alignment = left_wrap
+            c.border = box
+
+        ws_top.freeze_panes = None
+
+        bio = BytesIO()
+        wb.save(bio)
+        bio.seek(0)
+        return bio.read()
+
+    # ---- Export button ----
     export_placeholder.download_button(
         "Download Excel",
         data=build_xlsx_two_sheets(df),
-        file_name=f"{(meta.get('name') or 'Top20').replace(' ','_')}_Top20.xlsx",
+        file_name=f"{(meta.get('name') or 'Top20').replace(' ', '_')}_Top20.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
+
+    maybe_autosave()
 else:
-    st.info("Enter an Amazon Best Sellers URL and click **Fetch Top 20** to begin.")
+    st.info("Enter a Best Sellers URL, click **Fetch Top 20**, then you can download Excel.")
