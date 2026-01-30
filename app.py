@@ -493,12 +493,12 @@ if st.session_state.results is not None and not st.session_state.results.empty:
                     st.write("—")
             with c2:
                 st.markdown(
-                    f"<div class='card'><div class='tight'>"
+                    f"<div class='card'>"
                     f"<b>#{int(row['Rank'])}</b> — {row['Title'] or '(no title)'}<br>"
                     f"<span class='price'>{row['AmazonPrice'] or ''}</span>"
                     f"{('<br><span class=\"tiny\">' + row['SellThrough'] + '</span>') if row.get('SellThrough') else ''}<br>"
                     f"<span class='tiny'>ASIN: {row['ASIN']}</span>"
-                    f"</div></div>",
+                    f"</div>",
                     unsafe_allow_html=True,
                 )
                 if row.get("AmazonURL"):
